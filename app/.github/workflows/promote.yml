@@ -1,0 +1,66 @@
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version in app-docker-dev to release (e.g. 1.0.3)
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  VAULT_ADDR: http://127.0.0.1:8200
+  VAULT_NAMESPACE: ci-platform
+  REGISTRY: ${{ vars.JFROG_DOCKER_HOST }}
+  IMAGE: hello-registry-app
+
+jobs:
+  promote:
+    runs-on: [self-hosted, vault-jfrog-demo]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Job-scoped Docker config
+        run: echo "DOCKER_CONFIG=$RUNNER_TEMP/docker" >> "$GITHUB_ENV"
+
+      - name: Sign in to Vault with the job's GitHub identity
+        uses: hashicorp/vault-action@v4
+        with:
+          url: ${{ env.VAULT_ADDR }}
+          namespace: ${{ env.VAULT_NAMESPACE }}
+          method: jwt
+          path: github-actions
+          role: release
+          jwtGithubAudience: vault.ci-platform
+          exportToken: true
+
+      - name: Registry token from Vault
+        uses: ./.github/actions/jfrog-token
+        with:
+          role: release-promote
+          registry: ${{ env.REGISTRY }}
+
+      - name: Promote dev -> prod (server-side copy, no re-push)
+        env:
+          TAG: ${{ inputs.tag }} # via env, never interpolated into the script
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || { echo "::error::invalid tag"; exit 1; }
+          tag="$TAG"
+          curl -fsS -X POST -H "Authorization: Bearer $JF_TOKEN" -H 'Content-Type: application/json' \
+            "https://$REGISTRY/artifactory/api/docker/app-docker-dev/v2/promote" \
+            -d "{\"targetRepo\":\"app-docker-prod\",\"dockerRepository\":\"$IMAGE\",\"tag\":\"$tag\",\"copy\":true}"
+          curl -fsS -X PUT -H "Authorization: Bearer $JF_TOKEN" \
+            "https://$REGISTRY/artifactory/api/storage/app-docker-prod/$IMAGE/$tag?properties=release.by=$GITHUB_ACTOR;release.run=$GITHUB_RUN_ID&recursive=0"
+          echo "released $IMAGE:$tag to app-docker-prod" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Revoke everything this job was given
+        if: always()
+        run: |
+          [ -n "${VAULT_TOKEN:-}" ] && curl -fsS -X POST -H "X-Vault-Token: $VAULT_TOKEN" \
+            -H "X-Vault-Namespace: $VAULT_NAMESPACE" "$VAULT_ADDR/v1/auth/token/revoke-self" \
+            && echo "Vault token and its JFrog token revoked"
+          rm -rf "$DOCKER_CONFIG"

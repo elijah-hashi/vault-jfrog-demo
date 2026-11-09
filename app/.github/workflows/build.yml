@@ -1,0 +1,94 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  id-token: write # lets the job request a GitHub OIDC token for Vault
+  contents: read
+
+env:
+  VAULT_ADDR: http://127.0.0.1:8200
+  VAULT_NAMESPACE: ci-platform
+  REGISTRY: ${{ vars.JFROG_DOCKER_HOST }}
+  IMAGE: hello-registry-app
+
+jobs:
+  build:
+    runs-on: [self-hosted, vault-jfrog-demo]
+    env:
+      IS_PR: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Job-scoped Docker config
+        run: echo "DOCKER_CONFIG=$RUNNER_TEMP/docker" >> "$GITHUB_ENV"
+
+      - name: Sign in to Vault with the job's GitHub identity
+        uses: hashicorp/vault-action@v4
+        with:
+          url: ${{ env.VAULT_ADDR }}
+          namespace: ${{ env.VAULT_NAMESPACE }}
+          method: jwt
+          path: github-actions
+          role: ${{ env.IS_PR == 'true' && 'pr-build' || 'main-build' }}
+          jwtGithubAudience: vault.ci-platform
+          exportToken: true
+
+      - name: Registry token from Vault
+        uses: ./.github/actions/jfrog-token
+        with:
+          role: ${{ env.IS_PR == 'true' && 'ci-pull' || 'ci-publish' }}
+          registry: ${{ env.REGISTRY }}
+
+      - name: Build (base image through the registry's Docker Hub cache)
+        run: |
+          docker build \
+            --build-arg BASE="$REGISTRY/dockerhub-remote/library/nginx:1.27-alpine" \
+            --build-arg GIT_SHA="${GITHUB_SHA::12}" \
+            -t "$REGISTRY/app-docker-dev/$IMAGE:${GITHUB_SHA::12}" .
+
+      - name: Push to dev
+        if: env.IS_PR == 'false'
+        run: |
+          set -euo pipefail
+          ref="$REGISTRY/app-docker-dev/$IMAGE"
+          sha_tag="${GITHUB_SHA::12}"
+          version="1.0.$GITHUB_RUN_NUMBER"
+          docker push "$ref:$sha_tag"
+          docker tag "$ref:$sha_tag" "$ref:$version"
+          docker push "$ref:$version"
+          docker tag "$ref:$sha_tag" "$ref:main"
+          docker push "$ref:main"
+          # Record the version and its provenance as Artifactory properties.
+          props="build.version=$version;vcs.repo=$GITHUB_REPOSITORY;vcs.sha=$GITHUB_SHA;ci.run=$GITHUB_RUN_ID;ci.actor=$GITHUB_ACTOR"
+          for tag in "$version" "$sha_tag"; do
+            curl -fsS -X PUT -H "Authorization: Bearer $JF_TOKEN" \
+              "https://$REGISTRY/artifactory/api/storage/app-docker-dev/$IMAGE/$tag?properties=$props&recursive=0"
+          done
+          echo "pushed $ref:$version (also :$sha_tag and :main)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardrails (PR) - a PR can neither get nor use publish rights
+        if: env.IS_PR == 'true'
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-Vault-Token: $VAULT_TOKEN" \
+            -H "X-Vault-Namespace: $VAULT_NAMESPACE" "$VAULT_ADDR/v1/artifactory/token/ci-publish")
+          echo "Vault, PR identity asking for a publish token: HTTP $code"
+          [ "$code" = 403 ] || { echo "::error::expected 403 from Vault"; exit 1; }
+          if docker push "$REGISTRY/app-docker-dev/$IMAGE:${GITHUB_SHA::12}"; then
+            echo "::error::pull-only token was able to push"; exit 1
+          fi
+          echo "JFrog, push with the pull-only token: denied (as intended)"
+          echo "PR guardrails held: Vault refused a publish token; JFrog refused a push." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Revoke everything this job was given
+        if: always()
+        run: |
+          # Revoking the Vault token revokes its leases, and the plugin revokes
+          # the matching JFrog token. Nothing outlives the job.
+          [ -n "${VAULT_TOKEN:-}" ] && curl -fsS -X POST -H "X-Vault-Token: $VAULT_TOKEN" \
+            -H "X-Vault-Namespace: $VAULT_NAMESPACE" "$VAULT_ADDR/v1/auth/token/revoke-self" \
+            && echo "Vault token and its JFrog token revoked"
+          rm -rf "$DOCKER_CONFIG"
